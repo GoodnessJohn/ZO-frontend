@@ -3,27 +3,25 @@
 // the encrypted httpOnly session cookie. Only allowlisted paths and methods
 // are proxied (src/lib/bff/allowlist.ts), and request and response bodies
 // are streamed through.
+//
+// Latency attribution (#674): every proxied request emits one structured
+// info-level log line with the upstream duration (parsed from the
+// Server-Timing header the handler sets) and the total route duration, so a
+// slow page can be attributed to the backend or to the proxy from logs alone.
 import { proxy } from "../../../../lib/bff/handlers";
+import { logger } from "../../../../lib/logger";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 type Ctx = { params: Promise<{ path: string[] }> | { path: string[] } };
 
-// Structured logger convention used across the repo: a single JSON line on
-// stderr so it is picked up by the platform log collector.
-function logUpstreamFailure(entry: {
-  path: string;
-  elapsedMs: number;
-  status?: number;
-  errorClass?: string;
-}): void {
-  const line = JSON.stringify({
-    level: "error",
-    msg: "bff proxy upstream failure",
-    ...entry,
-  });
-  process.stderr.write(`${line}\n`);
+/** Extracts the `upstream;dur=<ms>` metric the proxy handler reports per request. */
+function upstreamDurMs(res: Response): number | undefined {
+  const header = res.headers.get("server-timing");
+  if (!header) return undefined;
+  const match = /upstream;dur=([0-9.]+)/.exec(header);
+  return match ? Number.parseFloat(match[1]) : undefined;
 }
 
 async function handle(req: Request, { params }: Ctx): Promise<Response> {
@@ -35,19 +33,33 @@ async function handle(req: Request, { params }: Ctx): Promise<Response> {
 
   try {
     const res = await proxy(req, segments);
+    const totalMs = Date.now() - startedAt;
+    const upstreamMs = upstreamDurMs(res);
     if (res.status >= 500) {
-      logUpstreamFailure({
+      logger.error("bff proxy upstream failure", {
         path: upstreamPath,
-        elapsedMs: Date.now() - startedAt,
+        method: req.method,
         status: res.status,
+        upstreamMs,
+        totalMs,
+      });
+    } else {
+      logger.info("bff proxy request", {
+        path: upstreamPath,
+        method: req.method,
+        status: res.status,
+        upstreamMs,
+        totalMs,
+        proxyMs: upstreamMs === undefined ? undefined : Math.max(totalMs - upstreamMs, 0),
       });
     }
     return res;
   } catch (err) {
-    logUpstreamFailure({
+    logger.error("bff proxy upstream failure", {
       path: upstreamPath,
-      elapsedMs: Date.now() - startedAt,
+      method: req.method,
       errorClass: err instanceof Error ? err.name : typeof err,
+      totalMs: Date.now() - startedAt,
     });
     return new Response(JSON.stringify({ error: "Bad Gateway" }), {
       status: 502,
