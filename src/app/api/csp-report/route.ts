@@ -3,9 +3,16 @@
 // (application/reports+json). Violations are normalised, de-noised, and
 // forwarded to monitoring. During the report-only rollout this is the
 // signal used to decide when to flip CSP_MODE=enforce.
+//
+// Rejected bodies (#676): anything that cannot be parsed or does not match a
+// known report shape is answered with 400 and a single structured warning
+// that states the rejection reason. The raw body is never echoed (it may
+// contain page URLs or samples), so triage can tell malformed reports apart
+// from accepted ones without leaking report content.
 import { NextResponse } from "next/server";
 import { captureMessage } from "../../../lib/monitoring";
 import { normalizeReports } from "../../../lib/security/cspReport";
+import { logger } from "../../../lib/logger";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +22,9 @@ const MAX_BYTES = 64 * 1024;
 // batch many violations; anything beyond this is silently dropped so one
 // request cannot flood logs/monitoring. Single-object payloads are unaffected.
 const MAX_REPORTS_PER_REQUEST = 20;
+// `report-uri` POSTs use application/csp-report; the Reporting API's
+// `report-to` delivery uses application/reports+json.
+const ACCEPTED_TYPES = new Set(["application/csp-report", "application/reports+json"]);
 // Browser extensions inject scripts into every page. Their violations are
 // noise, not attacks on us.
 const EXTENSION_SCHEMES = /^(chrome|moz|safari|safari-web)-extension:/;
@@ -37,13 +47,26 @@ export async function POST(req: Request): Promise<Response> {
   if (length > MAX_BYTES) return new Response(null, { status: 413 });
 
   let body: unknown;
+  let rawText: string;
   try {
-    const text = await req.text();
-    if (text.length > MAX_BYTES) return new Response(null, { status: 413 });
-    body = JSON.parse(text);
+    rawText = await req.text();
   } catch (err) {
-    const reason = err instanceof Error ? err.message : "unknown error";
-    console.warn(`[csp] malformed report: invalid JSON (${reason})`);
+    // The stream itself failed (truncated upload, client disconnect).
+    logger.warn("csp report rejected: request body could not be read", {
+      reason: err instanceof Error ? err.name : "unknown error",
+    });
+    return NextResponse.json({ error: "body could not be read" }, { status: 400 });
+  }
+  if (rawText.length > MAX_BYTES) return new Response(null, { status: 413 });
+
+  try {
+    body = JSON.parse(rawText);
+  } catch (err) {
+    // Malformed/truncated JSON: record why it was rejected without echoing the body.
+    logger.warn("csp report rejected: body is not valid JSON", {
+      reason: err instanceof Error ? err.name : "unknown error",
+      parseError: err instanceof Error ? err.message : undefined,
+    });
     return NextResponse.json({ error: "invalid JSON body" }, { status: 400 });
   }
 
@@ -52,15 +75,21 @@ export async function POST(req: Request): Promise<Response> {
     // Body parsed as JSON but matched neither the Reporting API array format
     // nor the legacy csp-report object format.
     const shape = Array.isArray(body) ? "array" : "object";
-    console.warn(`[csp] malformed report: unrecognised report shape (${shape})`);
+    logger.warn("csp report rejected: unrecognised report shape", { shape });
     return NextResponse.json({ error: "unrecognised report shape" }, { status: 400 });
   }
-  for (const v of violations) {
+  for (const v of violations.slice(0, MAX_REPORTS_PER_REQUEST)) {
     if (EXTENSION_SCHEMES.test(v.blockedUri) || EXTENSION_SCHEMES.test(v.sourceFile ?? "")) continue;
     const summary = `csp-violation ${v.disposition || "?"} ${v.directive} blocked=${redact(v.blockedUri)} doc=${redact(v.documentUri)}`;
-    console.warn(`[csp] ${summary}${v.sourceFile ? ` src=${redact(v.sourceFile)}:${v.line ?? "?"}` : ""}`);
+    logger.info("csp report accepted", {
+      directive: v.directive,
+      disposition: v.disposition,
+      blockedUri: redact(v.blockedUri),
+      documentUri: redact(v.documentUri),
+      sourceFile: v.sourceFile ? redact(v.sourceFile) : undefined,
+      line: v.line,
+    });
     void captureMessage(summary, v.disposition === "enforce" ? "error" : "warning");
   }
   return new Response(null, { status: 204 });
-}
 }
