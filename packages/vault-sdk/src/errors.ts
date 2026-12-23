@@ -55,6 +55,11 @@ export function isVaultSdkError(error: unknown): error is VaultSdkError {
   );
 }
 
+/** Maps an aborted/timeout request to a transport error naming the timeout budget (#677). */
+export function timeoutError(timeoutMs: number, cause?: unknown): VaultSdkError {
+  return new VaultSdkError("transport", `Vault API request timed out after ${timeoutMs}ms`, { cause });
+}
+
 /** Maps a non-2xx HTTP status to the SDK error taxonomy. `detail` is the backend message or status text. */
 export function httpError(status: number, code?: string, detail?: string): VaultSdkError {
   const options = { status, code };
